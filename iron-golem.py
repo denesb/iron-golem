@@ -5,10 +5,13 @@ import bottle
 import html
 import json
 import logging
+import os
 import pathlib
+import signal
 import socket
 import struct
 import subprocess
+import time
 
 
 logger = logging.getLogger('iron-golem')
@@ -52,7 +55,38 @@ class minecraft_server:
 
     @property
     def is_running(self):
+        return self._owns_process or self.find_external_process() is not None
+
+    @property
+    def _owns_process(self):
+        """Whether the server runs as a process started by this iron-golem instance."""
         return self._process is not None and self._process.poll() is None
+
+    def find_external_process(self):
+        """Return the pid of a server process not started by this iron-golem instance, or None.
+
+        Such processes are left behind when iron-golem is restarted while a server is running,
+        or the server can be started by hand. They are found by scanning /proc for a process
+        running this server's server.jar.
+        """
+        if self._owns_process:
+            return None
+        jar = self.path / 'server.jar'
+        for proc in pathlib.Path('/proc').iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                cmdline = (proc / 'cmdline').read_bytes().split(b'\0')
+                if not any(arg.endswith(b'server.jar') for arg in cmdline):
+                    continue
+                cwd = pathlib.Path(os.readlink(proc / 'cwd'))
+            except OSError:
+                # The process exited, or belongs to another user.
+                continue
+            for arg in cmdline:
+                if arg.endswith(b'server.jar') and (cwd / os.fsdecode(arg)).resolve() == jar:
+                    return int(proc.name)
+        return None
 
     @property
     def gamemode(self):
@@ -92,6 +126,17 @@ class minecraft_server:
         return self.config.get('server-ip', '') or '127.0.0.1'
 
     def start(self):
+        """Start the server, unless it is already running."""
+        if self._owns_process:
+            logger.info(f"server {self.path.name} is already running")
+            return
+        pid = self.find_external_process()
+        if pid is not None:
+            logger.info(f"server {self.path.name} is already running (pid {pid}), not started by this instance")
+            return
+        if self._logfile is not None:
+            # Left over from a server process which exited by itself.
+            self._logfile.close()
         self._logfile = open(self.log_path, 'w')
         args = [
             '/usr/bin/java',
@@ -105,8 +150,11 @@ class minecraft_server:
                                          cwd=self.path, text=True)
 
     def send_command(self, command):
-        """Send a command to the server console, return False if the server is not running."""
-        if not self.is_running:
+        """Send a command to the server console, return False if the server is not running.
+
+        Only possible for servers started by this iron-golem instance, which owns their stdin.
+        """
+        if not self._owns_process:
             return False
         # Echo the command into the log, so it is visible next to its output.
         self._logfile.write(f'> {command}\n')
@@ -120,6 +168,7 @@ class minecraft_server:
 
     def stop(self):
         if self._process is None:
+            self._stop_external()
             return
         # The server saves the world on SIGTERM, give it time to finish.
         self._process.terminate()
@@ -132,6 +181,21 @@ class minecraft_server:
         self._process = None
         self._logfile.close()
         self._logfile = None
+
+    def _stop_external(self):
+        pid = self.find_external_process()
+        if pid is None:
+            return
+        logger.info(f"stopping server {self.path.name} (pid {pid}), not started by this instance")
+        # Not our child, so it can't be waited for, poll until it is gone instead.
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 60
+        while self.find_external_process() == pid:
+            if time.monotonic() > deadline:
+                logger.warning(f"server {self.path.name} did not stop in time, killing it")
+                os.kill(pid, signal.SIGKILL)
+                deadline = float('inf')
+            time.sleep(0.5)
 
     def update_config(self, changes):
         """Change the given keys in server.properties, preserving the rest of the file.
@@ -412,8 +476,11 @@ def command(id):
     if not command or '\n' in command or '\r' in command:
         bottle.response.status = 400
         return {'error': 'Command must be a single, non-empty line'}
-    if not servers[int(id)].send_command(command):
+    server = servers[int(id)]
+    if not server.send_command(command):
         bottle.response.status = 409
+        if server.is_running:
+            return {'error': 'Server was not started by this iron-golem instance, cannot send commands to it'}
         return {'error': 'Server is not running'}
     return {}
 
