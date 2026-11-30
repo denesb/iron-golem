@@ -11,6 +11,7 @@ import signal
 import socket
 import struct
 import subprocess
+import threading
 import time
 
 
@@ -20,6 +21,10 @@ root = pathlib.Path(__file__).resolve().parent
 
 servers = {}
 last_id = 0
+
+# File with the paths of servers to start when iron-golem starts, set in main.
+state_file = None
+state_lock = threading.Lock()
 
 # Network name -> interface name, filled in from the command line in main.
 networks = {}
@@ -45,6 +50,8 @@ class minecraft_server:
 
         self._process = None
         self._logfile = None
+        # Serializes start/stop between requests and the autostart thread.
+        self._lock = threading.RLock()
 
     @property
     def ip(self):
@@ -125,8 +132,18 @@ class minecraft_server:
         """Address to reach the server on from this host."""
         return self.config.get('server-ip', '') or '127.0.0.1'
 
+    @property
+    def address_available(self):
+        """Whether the address the server listens on exists on this host."""
+        ip = self.config.get('server-ip', '')
+        return ip == '' or any(ip in addrs for addrs in interface_addresses().values())
+
     def start(self):
         """Start the server, unless it is already running."""
+        with self._lock:
+            self._start()
+
+    def _start(self):
         if self._owns_process:
             logger.info(f"server {self.path.name} is already running")
             return
@@ -167,6 +184,10 @@ class minecraft_server:
         return True
 
     def stop(self):
+        with self._lock:
+            self._stop()
+
+    def _stop(self):
         if self._process is None:
             self._stop_external()
             return
@@ -202,6 +223,10 @@ class minecraft_server:
 
         If the server is running, it is stopped before and restarted after the change.
         """
+        with self._lock:
+            self._update_config(changes)
+
+    def _update_config(self, changes):
         was_running = self.is_running
         if was_running:
             self.stop()
@@ -438,13 +463,17 @@ def static(filepath):
 @bottle.post('/start/<id>')
 def start(id):
     logger.debug(f"start({id})")
-    servers[int(id)].start()
+    server = servers[int(id)]
+    server.start()
+    set_autostart(server, True)
 
 
 @bottle.post('/stop/<id>')
 def stop(id):
     logger.debug(f"stop({id})")
-    servers[int(id)].stop()
+    server = servers[int(id)]
+    server.stop()
+    set_autostart(server, False)
 
 
 @bottle.post('/gamemode/<id>')
@@ -537,6 +566,74 @@ def log(id):
     return {'offset': new_offset, 'data': data.decode('utf-8', errors='replace'), 'reset': reset}
 
 
+def load_autostart():
+    """Return the set of server paths to start when iron-golem starts."""
+    try:
+        state = json.loads(state_file.read_text())
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as e:
+        logger.error(f"failed to read state file {state_file}: {e}")
+        return set()
+    return {pathlib.Path(path) for path in state.get('autostart', [])}
+
+
+def set_autostart(server, enabled):
+    """Remember whether the server should be started when iron-golem starts."""
+    with state_lock:
+        autostart = load_autostart()
+        if enabled:
+            autostart.add(server.path)
+        else:
+            autostart.discard(server.path)
+        state = {'autostart': sorted(str(path) for path in autostart)}
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        # Write atomically, so a reboot in the middle can't leave a corrupt file behind.
+        tmp = state_file.with_name(state_file.name + '.tmp')
+        tmp.write_text(json.dumps(state, indent=4) + '\n')
+        tmp.replace(state_file)
+
+
+def autostart_servers(timeout=300, interval=10):
+    """Start the servers which were running when iron-golem was last stopped.
+
+    Servers listening on a specific address (e.g. the VPN) are retried until the address
+    appears, as interfaces may still be coming up after a reboot.
+    """
+    autostart = load_autostart()
+    pending = [server for server in servers.values() if server.path in autostart]
+    missing = autostart - {server.path for server in servers.values()}
+    if missing:
+        logger.warning(f"servers to autostart not found: {', '.join(sorted(map(str, missing)))}")
+
+    deadline = time.monotonic() + timeout
+    while True:
+        waiting = []
+        for server in pending:
+            if server.address_available:
+                logger.info(f"autostarting server {server.path.name}")
+                try:
+                    server.start()
+                except OSError as e:
+                    logger.error(f"failed to autostart server {server.path.name}: {e}")
+            else:
+                waiting.append(server)
+        pending = waiting
+        if not pending:
+            return
+        if time.monotonic() > deadline:
+            for server in pending:
+                logger.warning(f"not autostarting server {server.path.name}: address {server.ip} did not appear")
+            return
+        logger.info(f"waiting for addresses of {', '.join(server.path.name for server in pending)} to appear")
+        time.sleep(interval)
+
+
+def default_state_file():
+    state_home = os.environ.get('XDG_STATE_HOME') or pathlib.Path.home() / '.local' / 'state'
+    return pathlib.Path(state_home) / 'iron-golem' / 'state.json'
+
+
 def find_server_dirs(path):
     dirs = []
     for f in path.iterdir():
@@ -560,6 +657,8 @@ if __name__ == '__main__':
     parser.add_argument("-p", "--port", action="store", type=int, default=10000, help="Port to listen on")
     parser.add_argument("-d", "--directory", action="store", type=str, default=".", help="Path to directory with the minecraft servers")
     parser.add_argument("--lan-interface", action="store", type=str, default=None, help="Local network interface (default: interface of the default route)")
+    parser.add_argument("--state-file", action="store", type=pathlib.Path, default=None,
+                        help="File to remember the running servers in, to start them again after a restart (default: $XDG_STATE_HOME/iron-golem/state.json)")
     parser.add_argument("--vpn-interface", action="store", type=str, default="tailscale0", help="VPN interface")
 
     args = parser.parse_args()
@@ -572,5 +671,9 @@ if __name__ == '__main__':
     for server_dir in server_dirs:
         server = minecraft_server(server_dir, parse_config(server_dir / 'server.properties'))
         servers[server.id] = server
+
+    state_file = (args.state_file or default_state_file()).resolve()
+    logger.info(f"state file: {state_file}")
+    threading.Thread(target=autostart_servers, name='autostart', daemon=True).start()
 
     bottle.run(host=args.address, port=args.port)
