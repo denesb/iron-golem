@@ -328,6 +328,29 @@ def network_address(network):
     return addrs[0] if addrs else None
 
 
+def build_info():
+    """Return a description of the running version: short commit hash and commit date.
+
+    Called once at startup, so it describes the code which is running, even if the
+    checkout is updated afterwards.
+    """
+    def git(*args):
+        return subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    try:
+        info = git('log', '-1', '--format=%h %cd', '--date=format:%Y-%m-%d %H:%M')
+        # Uncommitted changes to tracked files.
+        if git('status', '--porcelain', '--untracked-files=no'):
+            info += ' (modified)'
+        return info
+    except (OSError, subprocess.CalledProcessError) as e:
+        logger.warning(f"failed to determine the version from git: {e}")
+        return 'unknown version'
+
+
+version = 'unknown version'
+
+
 def default_route_interface():
     out = subprocess.run(['ip', '-j', 'route', 'show', 'default'], capture_output=True, text=True).stdout
     try:
@@ -446,6 +469,7 @@ def index():
             {' '.join(rows)}
         </tbody>
     </table>
+    <footer class="text-center text-body-secondary small my-3">iron-golem {html.escape(version)}</footer>
 </body>
 </html>'''
 
@@ -662,6 +686,9 @@ if __name__ == '__main__':
     parser.add_argument("--vpn-interface", action="store", type=str, default="tailscale0", help="VPN interface")
 
     args = parser.parse_args()
+
+    version = build_info()
+    logger.info(f"version: {version}")
 
     networks['lan'] = args.lan_interface or default_route_interface()
     networks['vpn'] = args.vpn_interface
